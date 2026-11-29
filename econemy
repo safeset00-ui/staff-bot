@@ -1,0 +1,360 @@
+"""Storage for the bot (SQLite, standard library only).
+
+Every user has three numbers:
+  hand - cash on hand / wallet (the ONLY money that can be bet or stolen)
+  owed - debt (earnings pay this off first)
+  bank - money in the bank (safe from robbery, must be withdrawn before betting)
+
+Plus cooldowns, an item inventory and (at most) one pet.
+
+All functions run without awaiting, so on a single event loop each one is atomic.
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+
+STARTING_HAND = 1000  # what a brand-new account starts with
+
+_conn: sqlite3.Connection | None = None
+
+
+@dataclass
+class Account:
+    hand: int
+    owed: int
+    bank: int
+
+
+@dataclass
+class Pet:
+    kind: str
+    level: int
+    xp: int
+
+
+class BadAmount(ValueError):
+    """Raised by parse_amount with a message that is safe to show the user."""
+
+
+def init(path: str = "staff.db") -> None:
+    global _conn
+    _conn = sqlite3.connect(path)
+    _conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS accounts (
+            user_id INTEGER PRIMARY KEY,
+            hand    INTEGER NOT NULL,
+            owed    INTEGER NOT NULL DEFAULT 0,
+            bank    INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS cooldowns (
+            user_id  INTEGER NOT NULL,
+            key      TEXT    NOT NULL,
+            ready_at REAL    NOT NULL,
+            PRIMARY KEY (user_id, key)
+        );
+        CREATE TABLE IF NOT EXISTS inventory (
+            user_id INTEGER NOT NULL,
+            item    TEXT    NOT NULL,
+            qty     INTEGER NOT NULL,
+            PRIMARY KEY (user_id, item)
+        );
+        CREATE TABLE IF NOT EXISTS pets (
+            user_id INTEGER PRIMARY KEY,
+            kind    TEXT    NOT NULL,
+            level   INTEGER NOT NULL DEFAULT 1,
+            xp      INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    _conn.commit()
+
+
+def _db() -> sqlite3.Connection:
+    if _conn is None:
+        raise RuntimeError("economy.init() has not been called")
+    return _conn
+
+
+def _ensure(user_id: int) -> None:
+    _db().execute(
+        "INSERT OR IGNORE INTO accounts (user_id, hand, owed, bank) VALUES (?, ?, 0, 0)",
+        (user_id, STARTING_HAND),
+    )
+
+
+# ------------------------------------------------------------ balances ----
+
+def get(user_id: int) -> Account:
+    _ensure(user_id)
+    row = _db().execute(
+        "SELECT hand, owed, bank FROM accounts WHERE user_id = ?", (user_id,)
+    ).fetchone()
+    _db().commit()
+    return Account(*row)
+
+
+def take_hand(user_id: int, amount: int) -> bool:
+    """Remove cash from hand (e.g. placing a bet). False if not enough on hand."""
+    _ensure(user_id)
+    cur = _db().execute(
+        "UPDATE accounts SET hand = hand - ? WHERE user_id = ? AND hand >= ?",
+        (amount, user_id, amount),
+    )
+    _db().commit()
+    return cur.rowcount == 1
+
+
+def give_hand(user_id: int, amount: int) -> None:
+    _ensure(user_id)
+    _db().execute(
+        "UPDATE accounts SET hand = hand + ? WHERE user_id = ?", (amount, user_id)
+    )
+    _db().commit()
+
+
+def deposit(user_id: int, amount: int) -> bool:
+    """Move cash from hand to bank. False if not enough on hand."""
+    _ensure(user_id)
+    cur = _db().execute(
+        "UPDATE accounts SET hand = hand - ?, bank = bank + ? WHERE user_id = ? AND hand >= ?",
+        (amount, amount, user_id, amount),
+    )
+    _db().commit()
+    return cur.rowcount == 1
+
+
+def withdraw(user_id: int, amount: int) -> bool:
+    """Move cash from bank to hand. False if not enough in the bank."""
+    _ensure(user_id)
+    cur = _db().execute(
+        "UPDATE accounts SET bank = bank - ?, hand = hand + ? WHERE user_id = ? AND bank >= ?",
+        (amount, amount, user_id, amount),
+    )
+    _db().commit()
+    return cur.rowcount == 1
+
+
+def credit(user_id: int, amount: int) -> tuple[int, int]:
+    """Pay out earnings. Debt is paid off first.
+
+    Returns (added_to_hand, paid_toward_debt).
+    """
+    _ensure(user_id)
+    owed = _db().execute("SELECT owed FROM accounts WHERE user_id = ?", (user_id,)).fetchone()[0]
+    to_debt = min(owed, amount)
+    to_hand = amount - to_debt
+    _db().execute(
+        "UPDATE accounts SET owed = owed - ?, hand = hand + ? WHERE user_id = ?",
+        (to_debt, to_hand, user_id),
+    )
+    _db().commit()
+    return to_hand, to_debt
+
+
+def debit(user_id: int, amount: int) -> tuple[int, int]:
+    """Take a loss or fine. Takes from hand first; anything the hand can't cover
+    becomes debt. Bank money is never touched.
+
+    Returns (taken_from_hand, added_to_debt).
+    """
+    _ensure(user_id)
+    hand = _db().execute("SELECT hand FROM accounts WHERE user_id = ?", (user_id,)).fetchone()[0]
+    taken = min(hand, amount)
+    debt = amount - taken
+    _db().execute(
+        "UPDATE accounts SET hand = hand - ?, owed = owed + ? WHERE user_id = ?",
+        (taken, debt, user_id),
+    )
+    _db().commit()
+    return taken, debt
+
+
+def transfer(from_id: int, to_id: int, amount: int) -> bool:
+    """Send cash on hand from one user to another. False if sender can't cover it."""
+    _ensure(from_id)
+    _ensure(to_id)
+    cur = _db().execute(
+        "UPDATE accounts SET hand = hand - ? WHERE user_id = ? AND hand >= ?",
+        (amount, from_id, amount),
+    )
+    if cur.rowcount != 1:
+        _db().rollback()
+        return False
+    _db().execute("UPDATE accounts SET hand = hand + ? WHERE user_id = ?", (amount, to_id))
+    _db().commit()
+    return True
+
+
+def steal(thief_id: int, victim_id: int, fraction: float) -> int:
+    """Move `fraction` of the victim's cash on hand to the thief.
+    Returns the amount stolen, or 0 if the victim has nothing on hand.
+    """
+    _ensure(thief_id)
+    _ensure(victim_id)
+    hand = _db().execute("SELECT hand FROM accounts WHERE user_id = ?", (victim_id,)).fetchone()[0]
+    if hand <= 0:
+        _db().commit()
+        return 0
+    amount = min(hand, max(1, int(hand * fraction)))
+    _db().execute("UPDATE accounts SET hand = hand - ? WHERE user_id = ?", (amount, victim_id))
+    _db().execute("UPDATE accounts SET hand = hand + ? WHERE user_id = ?", (amount, thief_id))
+    _db().commit()
+    return amount
+
+
+def top_networth(limit: int) -> list[tuple[int, int]]:
+    """Richest accounts as (user_id, net_worth), where net worth = hand + bank - owed."""
+    rows = _db().execute(
+        "SELECT user_id, hand + bank - owed AS nw FROM accounts ORDER BY nw DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+# ----------------------------------------------------------- cooldowns ----
+
+def cooldown_left(user_id: int, key: str) -> float:
+    """Seconds until the cooldown ends (0 if ready)."""
+    row = _db().execute(
+        "SELECT ready_at FROM cooldowns WHERE user_id = ? AND key = ?", (user_id, key)
+    ).fetchone()
+    if row is None:
+        return 0.0
+    return max(0.0, row[0] - time.time())
+
+
+def set_cooldown(user_id: int, key: str, seconds: float) -> None:
+    _db().execute(
+        "INSERT INTO cooldowns (user_id, key, ready_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(user_id, key) DO UPDATE SET ready_at = excluded.ready_at",
+        (user_id, key, time.time() + seconds),
+    )
+    _db().commit()
+
+
+# ----------------------------------------------------------- inventory ----
+
+def get_inventory(user_id: int) -> dict[str, int]:
+    rows = _db().execute(
+        "SELECT item, qty FROM inventory WHERE user_id = ? AND qty > 0", (user_id,)
+    ).fetchall()
+    return {item: qty for item, qty in rows}
+
+
+def item_count(user_id: int, key: str) -> int:
+    row = _db().execute(
+        "SELECT qty FROM inventory WHERE user_id = ? AND item = ?", (user_id, key)
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def add_item(user_id: int, key: str, qty: int = 1) -> None:
+    _db().execute(
+        "INSERT INTO inventory (user_id, item, qty) VALUES (?, ?, ?) "
+        "ON CONFLICT(user_id, item) DO UPDATE SET qty = qty + excluded.qty",
+        (user_id, key, qty),
+    )
+    _db().commit()
+
+
+def remove_item(user_id: int, key: str, qty: int) -> bool:
+    """Remove items. False if the user doesn't have that many."""
+    cur = _db().execute(
+        "UPDATE inventory SET qty = qty - ? WHERE user_id = ? AND item = ? AND qty >= ?",
+        (qty, user_id, key, qty),
+    )
+    if cur.rowcount != 1:
+        _db().rollback()
+        return False
+    _db().execute("DELETE FROM inventory WHERE user_id = ? AND item = ? AND qty <= 0", (user_id, key))
+    _db().commit()
+    return True
+
+
+# ---------------------------------------------------------------- pets ----
+
+def get_pet(user_id: int) -> Pet | None:
+    row = _db().execute(
+        "SELECT kind, level, xp FROM pets WHERE user_id = ?", (user_id,)
+    ).fetchone()
+    return Pet(*row) if row else None
+
+
+def create_pet(user_id: int, kind: str) -> bool:
+    """Give the user a level 1 pet. False if they already have one."""
+    cur = _db().execute(
+        "INSERT OR IGNORE INTO pets (user_id, kind, level, xp) VALUES (?, ?, 1, 0)",
+        (user_id, kind),
+    )
+    _db().commit()
+    return cur.rowcount == 1
+
+
+def set_pet_progress(user_id: int, level: int, xp: int) -> None:
+    _db().execute(
+        "UPDATE pets SET level = ?, xp = ? WHERE user_id = ?", (level, xp, user_id)
+    )
+    _db().commit()
+
+
+# ------------------------------------------------------------- amounts ----
+
+def parse_amount(raw: str, available: int, where: str) -> int:
+    """Turn '1000' or 'all' into a whole number, checked against what is available.
+
+    `where` is shown in errors, e.g. "on hand" or "in the bank".
+    """
+    text = raw.strip().lower().replace(",", "")
+    if text == "all":
+        if available <= 0:
+            raise BadAmount(f"You have nothing {where}.")
+        return available
+    try:
+        amount = int(text)
+    except ValueError:
+        raise BadAmount("Amount must be a whole number or `all`.") from None
+    if amount <= 0:
+        raise BadAmount("Amount must be at least 1.")
+    if amount > available:
+        raise BadAmount(f"You only have **ðµ {available:,}** {where}.")
+    return amount
+
+
+# --------------------------------------------------------- admin tools ----
+
+MAX_BALANCE = 10**15  # admin commands can't push anyone's cash above this
+
+
+def set_hand(user_id: int, amount: int) -> None:
+    _ensure(user_id)
+    _db().execute("UPDATE accounts SET hand = ? WHERE user_id = ?", (amount, user_id))
+    _db().commit()
+
+
+def parse_positive(raw: str) -> int:
+    """A whole number from 1 up to MAX_BALANCE (used by !add-money)."""
+    text = raw.strip().lower().replace(",", "")
+    try:
+        amount = int(text)
+    except ValueError:
+        raise BadAmount("Amount must be a whole number.") from None
+    if amount <= 0:
+        raise BadAmount("Amount must be at least 1.")
+    if amount > MAX_BALANCE:
+        raise BadAmount(f"Amount can't be more than {MAX_BALANCE:,}.")
+    return amount
+
+
+def parse_factor(raw: str) -> Decimal:
+    """A multiplier like 2, 1.5 or 0.5 (used by !multiply)."""
+    try:
+        factor = Decimal(raw.strip())
+    except InvalidOperation:
+        raise BadAmount("Multiplier must be a number like `2` or `1.5`.") from None
+    if not factor.is_finite() or factor < Decimal("0.001") or factor > Decimal(1_000_000):
+        raise BadAmount("Multiplier must be between 0.001 and 1,000,000.")
+    return factor
