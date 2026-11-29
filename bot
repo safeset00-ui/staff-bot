@@ -1,0 +1,474 @@
+from __future__ import annotations
+
+import os
+import random
+
+import discord
+from discord.ext import commands
+from dotenv import load_dotenv
+
+# Loads DISCORD_TOKEN (and optionally DB_PATH) from a local .env file if one exists.
+# On a host, set them as environment variables instead.
+load_dotenv()
+
+import casino  # noqa: E402
+import economy  # noqa: E402
+from common import BOT_NAME, EMBED_COLOR, PREFIX, bank_hint, make_embed, money  # noqa: E402
+
+# Command modules (cogs) loaded when the bot starts.
+EXTENSIONS = ("cogs.earning", "cogs.exploring", "cogs.items", "cogs.social", "cogs.admin")
+
+# A help page is split once its description would pass this many characters.
+HELP_PAGE_LIMIT = 800
+
+intents = discord.Intents.default()
+intents.message_content = True  # required for ! commands; also enable it in the Developer Portal
+
+
+class StaffContext(commands.Context):
+    """Any embed sent through ctx.send() gets the black strip unless it
+    already has a color set, so embeds can't slip through in another color."""
+
+    async def send(self, content=None, **kwargs):
+        embed = kwargs.get("embed")
+        if embed is not None and embed.colour is None:
+            embed.colour = EMBED_COLOR
+        for e in kwargs.get("embeds") or []:
+            if e.colour is None:
+                e.colour = EMBED_COLOR
+        return await super().send(content, **kwargs)
+
+
+class StaffBot(commands.Bot):
+    async def get_context(self, message, *, cls=StaffContext):
+        return await super().get_context(message, cls=cls)
+
+    async def setup_hook(self):
+        for extension in EXTENSIONS:
+            await self.load_extension(extension)
+
+
+# help_command=None because we provide our own !help below.
+bot = StaffBot(
+    command_prefix=PREFIX,
+    intents=intents,
+    help_command=None,
+    case_insensitive=True,  # !BAL works the same as !bal
+)
+
+
+# ---------------------------------------------------------------- help ----
+
+class HelpPaginator(discord.ui.View):
+    """Prev / Next buttons that swap the embed on the same message."""
+
+    def __init__(self, author_id: int, pages: list[discord.Embed]):
+        super().__init__(timeout=120)
+        self.author_id = author_id
+        self.pages = pages
+        self.index = 0
+        self.message: discord.Message | None = None
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        self.prev_button.disabled = self.index == 0
+        self.next_button.disabled = self.index == len(self.pages) - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                f"Only the person who ran `{PREFIX}help` can use these buttons.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Prev", style=discord.ButtonStyle.secondary)
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.index -= 1
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.pages[self.index], view=self)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.index += 1
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.pages[self.index], view=self)
+
+    async def on_timeout(self):
+        # Grey out the buttons when nobody has clicked for a while.
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+def build_help_pages(ctx: commands.Context) -> list[discord.Embed]:
+    entries = []
+    for cmd in sorted(ctx.bot.commands, key=lambda c: c.name):
+        if cmd.hidden:
+            continue
+        usage = f"{PREFIX}{cmd.qualified_name} {cmd.signature}".strip()
+        lines = [f"**`{usage}`**", cmd.help or "No description."]
+        if cmd.aliases:
+            lines.append("Also: " + ", ".join(f"`{PREFIX}{a}`" for a in cmd.aliases))
+        entries.append("\n".join(lines))
+
+    # Pack entries into pages of at most HELP_PAGE_LIMIT characters.
+    chunks, current = [], ""
+    for entry in entries:
+        entry = entry[:HELP_PAGE_LIMIT]  # a single entry can never overflow a page
+        joined = f"{current}\n\n{entry}" if current else entry
+        if len(joined) > HELP_PAGE_LIMIT and current:
+            chunks.append(current)
+            current = entry
+        else:
+            current = joined
+    if current:
+        chunks.append(current)
+    if not chunks:
+        chunks = ["No commands available."]
+
+    total = len(chunks)
+    pages = []
+    for i, text in enumerate(chunks, start=1):
+        embed = make_embed(f"{BOT_NAME} Commands", text)
+        embed.set_footer(text=f"Page {i}/{total}")
+        pages.append(embed)
+    return pages
+
+
+@bot.command(name="help", help="Show this list of commands")
+async def help_command(ctx: commands.Context):
+    pages = build_help_pages(ctx)
+    if len(pages) == 1:
+        # Everything fits in one embed, so no buttons needed.
+        await ctx.send(embed=pages[0])
+        return
+    view = HelpPaginator(ctx.author.id, pages)
+    view.message = await ctx.send(embed=pages[0], view=view)
+
+
+# ------------------------------------------------------------- economy ----
+
+async def resolve_amount(ctx, raw: str, available: int, where: str, hint: str = ""):
+    """Parse '1000' / 'all'. On a bad amount, replies with an error embed and returns None."""
+    try:
+        return economy.parse_amount(raw, available, where)
+    except economy.BadAmount as e:
+        await ctx.send(embed=make_embed("Invalid amount", f"{e}{hint}"))
+        return None
+
+
+@bot.command(name="balance", aliases=["bal"], help="Show your amount on hand, amount owed and bank balance")
+async def balance(ctx: commands.Context):
+    acc = economy.get(ctx.author.id)
+    embed = make_embed(f"{ctx.author.display_name}'s Balance")
+    embed.add_field(name="Amount on hand", value=money(acc.hand), inline=False)
+    embed.add_field(name="Amount owed", value=money(acc.owed), inline=False)
+    embed.add_field(name="Bank balance", value=money(acc.bank), inline=False)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="deposit", aliases=["dep"], help="Move money from your hand into the bank. Amount is a number or `all`")
+async def deposit(ctx: commands.Context, amount: str):
+    acc = economy.get(ctx.author.id)
+    amt = await resolve_amount(ctx, amount, acc.hand, "on hand")
+    if amt is None:
+        return
+    if not economy.deposit(ctx.author.id, amt):
+        await ctx.send(embed=make_embed("Failed", "Couldn't complete that deposit. Try again."))
+        return
+    acc = economy.get(ctx.author.id)
+    await ctx.send(embed=make_embed(
+        "Deposit",
+        f"Deposited **{money(amt)}** into your bank.\n\n"
+        f"On hand: {money(acc.hand)}\nBank: {money(acc.bank)}",
+    ))
+
+
+@bot.command(name="withdraw", aliases=["with"], help="Take money out of the bank into your hand. Amount is a number or `all`")
+async def withdraw(ctx: commands.Context, amount: str):
+    acc = economy.get(ctx.author.id)
+    amt = await resolve_amount(ctx, amount, acc.bank, "in the bank")
+    if amt is None:
+        return
+    if not economy.withdraw(ctx.author.id, amt):
+        await ctx.send(embed=make_embed("Failed", "Couldn't complete that withdrawal. Try again."))
+        return
+    acc = economy.get(ctx.author.id)
+    await ctx.send(embed=make_embed(
+        "Withdraw",
+        f"Withdrew **{money(amt)}** from your bank.\n\n"
+        f"On hand: {money(acc.hand)}\nBank: {money(acc.bank)}",
+    ))
+
+
+# ----------------------------------------------------------- blackjack ----
+
+active_blackjack: set[int] = set()  # users with a game in progress (one game at a time)
+
+BJ_OUTCOMES = {
+    "blackjack": "Blackjack! You win",
+    "win": "You win!",
+    "push": "Push",
+    "lose": "You lose",
+}
+
+
+class BlackjackView(discord.ui.View):
+    def __init__(self, ctx: commands.Context, bet: int, deck, player, dealer):
+        super().__init__(timeout=90)
+        self.ctx = ctx
+        self.bet = bet
+        self.deck = deck
+        self.player = player
+        self.dealer = dealer
+        self.message: discord.Message | None = None
+        self.finished = False
+
+    def build_embed(self, reveal=False, outcome=None, payout=0, note=None) -> discord.Embed:
+        p_val = casino.hand_value(self.player)
+        title = "Blackjack" if outcome is None else f"Blackjack - {BJ_OUTCOMES[outcome]}"
+        embed = make_embed(title, note)
+
+        embed.add_field(
+            name=f"Your hand ({p_val})",
+            value=" ".join(f"`{casino.card_str(c)}`" for c in self.player),
+            inline=False,
+        )
+        if reveal:
+            d_cards = " ".join(f"`{casino.card_str(c)}`" for c in self.dealer)
+            embed.add_field(
+                name=f"Dealer's hand ({casino.hand_value(self.dealer)})",
+                value=d_cards,
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="Dealer's hand",
+                value=f"`{casino.card_str(self.dealer[0])}` `??`",
+                inline=False,
+            )
+        embed.add_field(name="Bet", value=money(self.bet), inline=True)
+
+        if outcome is not None:
+            net = payout - self.bet
+            if net > 0:
+                result = f"Won {money(net)}"
+            elif net < 0:
+                result = f"Lost {money(-net)}"
+            else:
+                result = "Bet returned"
+            embed.add_field(name="Result", value=result, inline=True)
+            embed.add_field(
+                name="On hand", value=money(economy.get(self.ctx.author.id).hand), inline=True
+            )
+        else:
+            embed.set_footer(text="Hit to draw a card, Stand to hold.")
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.ctx.author.id:
+            await interaction.response.send_message("This isn't your game.", ephemeral=True)
+            return False
+        return True
+
+    async def finish(self, interaction: discord.Interaction | None = None, note: str | None = None):
+        """Settle the game once: dealer plays, payout is paid, embed is updated."""
+        if self.finished:
+            return
+        self.finished = True
+        uid = self.ctx.author.id
+        active_blackjack.discard(uid)
+        self.stop()
+
+        if (
+            casino.hand_value(self.player) <= 21
+            and not casino.is_blackjack(self.player)
+            and not casino.is_blackjack(self.dealer)
+        ):
+            casino.dealer_play(self.deck, self.dealer)
+
+        outcome, payout = casino.blackjack_result(self.player, self.dealer, self.bet)
+        if payout:
+            economy.give_hand(uid, payout)
+
+        embed = self.build_embed(reveal=True, outcome=outcome, payout=payout, note=note)
+        try:
+            if interaction is not None:
+                await interaction.response.edit_message(embed=embed, view=None)
+            elif self.message is not None:
+                await self.message.edit(embed=embed, view=None)
+        except discord.HTTPException:
+            pass
+
+    @discord.ui.button(label="Hit", style=discord.ButtonStyle.secondary)
+    async def hit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.player.append(self.deck.pop())
+        value = casino.hand_value(self.player)
+        if value > 21:
+            await self.finish(interaction, note="You busted.")
+        elif value == 21:
+            await self.finish(interaction)  # 21 can't be improved, so stand automatically
+        else:
+            await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="Stand", style=discord.ButtonStyle.secondary)
+    async def stand(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.finish(interaction)
+
+    async def on_timeout(self):
+        await self.finish(note="Timed out, so you stood automatically.")
+
+
+@bot.command(
+    name="black-jack",
+    aliases=["bj", "blackjack"],
+    help="Play blackjack against the dealer. Blackjack pays 3:2. Bet is a number or `all`",
+)
+async def blackjack(ctx: commands.Context, amount: str):
+    uid = ctx.author.id
+    if uid in active_blackjack:
+        await ctx.send(embed=make_embed("Blackjack", "You already have a blackjack game running. Finish it first."))
+        return
+
+    acc = economy.get(uid)
+    bet = await resolve_amount(ctx, amount, acc.hand, "on hand", bank_hint(acc))
+    if bet is None:
+        return
+    if not economy.take_hand(uid, bet):
+        await ctx.send(embed=make_embed("Failed", "Couldn't place that bet. Try again."))
+        return
+
+    active_blackjack.add(uid)
+    deck = casino.new_deck()
+    player = [deck.pop(), deck.pop()]
+    dealer = [deck.pop(), deck.pop()]
+    view = BlackjackView(ctx, bet, deck, player, dealer)
+
+    try:
+        view.message = await ctx.send(embed=view.build_embed(), view=view)
+    except discord.HTTPException:
+        # Couldn't even show the game, so give the bet back.
+        active_blackjack.discard(uid)
+        economy.give_hand(uid, bet)
+        raise
+
+    # Someone was dealt a natural blackjack: the game ends right away.
+    if casino.is_blackjack(player) or casino.is_blackjack(dealer):
+        await view.finish()
+
+
+# --------------------------------------------------------------- slots ----
+
+@bot.command(
+    name="slot-machine",
+    aliases=["slot"],
+    help="Spin the slot machine. Three of a kind wins big, two of a kind returns your bet. Bet is a number or `all`",
+)
+async def slot_machine(ctx: commands.Context, amount: str):
+    uid = ctx.author.id
+    acc = economy.get(uid)
+    bet = await resolve_amount(ctx, amount, acc.hand, "on hand", bank_hint(acc))
+    if bet is None:
+        return
+    if not economy.take_hand(uid, bet):
+        await ctx.send(embed=make_embed("Failed", "Couldn't place that bet. Try again."))
+        return
+
+    reels = casino.spin()
+    multiplier, kind = casino.slot_result(reels)
+    payout = int(bet * multiplier)
+    if payout:
+        economy.give_hand(uid, payout)
+
+    if kind == "triple":
+        headline = f"JACKPOT! Three of a kind ({multiplier}x)"
+    elif kind == "pair":
+        headline = "Two of a kind - your bet is returned"
+    else:
+        headline = "No match"
+
+    net = payout - bet
+    if net > 0:
+        result = f"Won {money(net)}"
+    elif net < 0:
+        result = f"Lost {money(-net)}"
+    else:
+        result = "Bet returned"
+
+    embed = make_embed("ð° Slot Machine", f"**{'  |  '.join(reels)}**\n\n{headline}")
+    embed.add_field(name="Bet", value=money(bet), inline=True)
+    embed.add_field(name="Result", value=result, inline=True)
+    embed.add_field(name="On hand", value=money(economy.get(uid).hand), inline=True)
+    await ctx.send(embed=embed)
+
+
+# ---------------------------------------------------------- misc fun ----
+
+@bot.command(name="ping", help="Check that the bot is alive")
+async def ping(ctx: commands.Context):
+    await ctx.send(embed=make_embed("Pong!", f"{round(bot.latency * 1000)} ms"))
+
+
+@bot.command(name="hello", help="Say hello")
+async def hello(ctx: commands.Context):
+    await ctx.send(embed=make_embed(f"{BOT_NAME}", f"Hello, {ctx.author.mention}!"))
+
+
+@bot.command(name="roll", help="Roll a die (default 6 sides, max 1000)")
+async def roll(ctx: commands.Context, sides: int = 6):
+    if not 2 <= sides <= 1000:
+        await ctx.send(embed=make_embed("Invalid", "Pick a number of sides between 2 and 1000."))
+        return
+    await ctx.send(embed=make_embed("ð² Dice roll", f"You rolled a **{random.randint(1, sides)}** (d{sides})"))
+
+
+@bot.command(name="coinflip", help="Flip a coin")
+async def coinflip(ctx: commands.Context):
+    await ctx.send(embed=make_embed("ðª Coin flip", random.choice(["Heads", "Tails"])))
+
+
+# ------------------------------------------------------------- startup ----
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user} (id: {bot.user.id})")
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError):
+    if isinstance(error, commands.CommandNotFound):
+        return  # ignore unknown commands
+    if isinstance(error, commands.MissingRequiredArgument):
+        usage = f"{PREFIX}{ctx.invoked_with} {ctx.command.signature}".strip()
+        text = f"Usage: `{usage}`"
+        if error.param.name == "amount":
+            text += "\nUse a number or `all`."
+        await ctx.send(embed=make_embed("Missing input", text))
+        return
+    if isinstance(error, commands.MemberNotFound):
+        await ctx.send(embed=make_embed("Member not found", "I couldn't find that member. Mention them or use their name."))
+        return
+    if isinstance(error, commands.BadArgument):
+        await ctx.send(embed=make_embed("Invalid input", f"Try `{PREFIX}help`."))
+        return
+    if isinstance(error, commands.NoPrivateMessage):
+        await ctx.send(embed=make_embed("Server only", "This command only works in a server."))
+        return
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send(embed=make_embed("No permission", "You need the **Administrator** permission to use this command."))
+        return
+    raise error
+
+
+if __name__ == "__main__":
+    token = os.environ.get("DISCORD_TOKEN")
+    if not token:
+        raise SystemExit("DISCORD_TOKEN is not set. See README.md.")
+    economy.init(os.environ.get("DB_PATH", "staff.db"))
+    bot.run(token)
